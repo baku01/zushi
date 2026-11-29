@@ -222,6 +222,11 @@ static auto mod_mkoverlay(fs::path src, fs::path dst, fs::path game, fs::names m
         // of them to copy from the player's game WADs. Without this they play with no sound.
         wad::add_skin_sounds(mod_index, src / mod_name, game_index, game);
 
+        // Those skins take the base skin's identity but load the game's data of the skin they come
+        // from: its effect filters and two-layer sounds are matched to that identity (after the sound
+        // banks above, which this reads).
+        wad::fix_rebased_skins(mod_index, game_index);
+
         // We have to resolve any conflicts inside mod itself
         mod_index.resolve_conflicts(mod_index, ignoreConflict);
 
