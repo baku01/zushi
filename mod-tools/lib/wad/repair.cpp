@@ -986,6 +986,9 @@ namespace {
             std::string path;
             EntryData* mod_entry = nullptr;  // the mod's own file: the only kind ever changed
             Bank bank;
+            bool from_mod = false;            // the mod ships the file (whether or not it can be rewritten)
+            std::string game_mount;           // for the game's files: the WAD holding it
+            bool exact = false;               // the bank writes back byte for byte
         };
         std::vector<Source> banks;
         std::unordered_map<std::uint32_t, std::pair<std::size_t, std::size_t>> events;  // id -> bank, object
@@ -998,6 +1001,7 @@ namespace {
                 auto const name = hash::Xxh64(path);
                 auto const* data = (EntryData const*)nullptr;
                 auto* mod_entry = (EntryData*)nullptr;
+                auto game_mount = std::string{};
                 if (from_mod) {
                     for (auto& [_, mounted] : mod.mounts) {
                         if (auto i = mounted.archive.entries.find(name); i != mounted.archive.entries.end()) {
@@ -1006,23 +1010,27 @@ namespace {
                         }
                     }
                 }
+                auto const from_mod_file = data != nullptr;
                 if (!data) {
-                    for (auto const& [_, mounted] : game.mounts) {
+                    for (auto const& [mount_name, mounted] : game.mounts) {
                         if (auto i = mounted.archive.entries.find(name); i != mounted.archive.entries.end()) {
                             data = &i->second;
+                            game_mount = mount_name;
                             break;
                         }
                     }
                 }
                 if (!data) continue;
                 auto bank = std::optional<Bank>{};
+                auto exact = false;
                 try {
                     auto const bytes = data->into_decompressed().bytes();
                     auto const view = std::string_view(bytes.data(), bytes.size());
                     if (!view.starts_with("BKHD")) continue;
                     bank = Bank::parse(view);
                     // Only a bank this code can write back byte for byte is ever changed
-                    if (bank && mod_entry && bank->serialize() != view) mod_entry = nullptr;
+                    exact = bank && bank->serialize() == view;
+                    if (!exact) mod_entry = nullptr;
                 } catch (std::exception const&) {
                     error::stack().clear();
                     continue;
@@ -1034,7 +1042,12 @@ namespace {
                     if (object.type == 4) result.events.try_emplace(object.id, index, i);
                     if (object.type == 3) result.actions.try_emplace(object.id, index);
                 }
-                result.banks.push_back(Source{.path = path, .mod_entry = mod_entry, .bank = std::move(*bank)});
+                result.banks.push_back(Source{.path = path,
+                                              .mod_entry = mod_entry,
+                                              .bank = std::move(*bank),
+                                              .from_mod = from_mod_file,
+                                              .game_mount = game_mount,
+                                              .exact = exact});
             }
             return result;
         }
@@ -1060,6 +1073,63 @@ namespace {
         auto const third = second == std::string::npos ? second : name.find('_', second + 1);
         if (third == std::string::npos || third == second + 1 || third + 1 == name.size()) return std::nullopt;
         return EventName{name.substr(0, second), name.substr(second + 1, third - second - 1), name.substr(third + 1)};
+    }
+
+    // Events a package's own banks define that one of the game's banks the skin loads before them
+    // defines too, differently (a package made for the base skin lists the game's base banks and then its
+    // own, which name the skin's sounds by the base tag). Two loaded banks defining one id leave Wwise
+    // keeping only one, the first loaded, so the package's sound or voice line was lost to the base
+    // skin's. The game's bank gets a copy in the mod without those events, leaving the package's
+    // definitions the only ones whichever one Wwise would keep. Returns the events removed.
+    auto unshadow_package_events(Object const& package_skin, Index& mod, Index const& game, std::string const& mod_name)
+        -> std::size_t {
+        auto const audio = audio_of(package_skin);
+        auto banks = LoadedBanks::load(audio.bank_paths, mod, game, true);
+        // id -> (bank, object) of every definition, in load order
+        auto definitions = std::unordered_map<std::uint32_t, std::vector<std::pair<std::size_t, std::size_t>>>{};
+        for (std::size_t b = 0; b != banks.banks.size(); ++b) {
+            auto const& objects = banks.banks[b].bank.objects;
+            for (std::size_t o = 0; o != objects.size(); ++o) {
+                if (objects[o].type == 4) definitions[objects[o].id].emplace_back(b, o);
+            }
+        }
+        auto drop = std::map<std::size_t, std::unordered_set<std::uint32_t>>{};
+        for (auto const& [id, where] : definitions) {
+            if (where.size() < 2) continue;
+            auto const [first_bank, first_object] = where.front();
+            auto const& first = banks.banks[first_bank];
+            if (first.from_mod || !first.exact || first.game_mount.empty()) continue;
+            auto const& body = first.bank.objects[first_object].body;
+            auto const overridden = std::any_of(where.begin() + 1, where.end(), [&](auto const& at) {
+                auto const& source = banks.banks[at.first];
+                return source.from_mod && source.bank.objects[at.second].body != body;
+            });
+            if (overridden) drop[first_bank].insert(id);
+        }
+        auto removed = std::size_t{};
+        for (auto const& [index, ids] : drop) {
+            auto& source = banks.banks[index];
+            auto bank = source.bank;
+            std::erase_if(bank.objects, [&](auto const& object) { return object.type == 4 && ids.contains(object.id); });
+            auto const out = bank.serialize();
+            auto const check = Bank::parse(out);
+            lol_throw_if_msg(!check || check->objects.size() != bank.objects.size(),
+                             "Rewritten sound bank {} doesn't read back",
+                             source.path);
+            auto const* game_wad = &game.mounts.at(source.game_mount);
+            auto target = mod.mounts.find(source.game_mount);
+            if (target == mod.mounts.end()) {
+                target = mod.mounts
+                             .emplace(source.game_mount, Mounted{fs::path("WAD") / game_wad->relpath.filename(), Archive{}})
+                             .first;
+            }
+            target->second.archive.entries.insert_or_assign(
+                hash::Xxh64(source.path),
+                EntryData::from_raw(io::Bytes::from_vector(std::vector<char>(out.begin(), out.end())), 0));
+            removed += ids.size();
+        }
+        if (removed) logi("Left {} sound event(s) of {} to the package's own banks", removed, mod_name);
+        return removed;
     }
 
     // Gives back the base layer of the requests the game's skin answers with two layers (base tag and
@@ -1136,6 +1206,9 @@ namespace {
                 for (auto const& name : *names) {
                     auto const parts = split_event(name);
                     if (!parts || !tagged(real.tags, parts->tag)) continue;
+                    // Voice lines are one voice or the other: the game's skin loads the base voice and its
+                    // own with the same line names, so they are never layered
+                    if (!same_text(parts->kind, "Play_sfx") && !same_text(parts->kind, "Stop_sfx")) continue;
                     for (auto const& base_tag : base_tags) {
                         auto request = EventName{parts->kind, base_tag, parts->rest};
                         if (seen.insert(lower(request.kind + "_" + request.tag + "_" + request.rest)).second) {
@@ -1297,6 +1370,12 @@ auto wad::fix_rebased_skins(Index& mod, Index const& game) -> std::size_t {
             }
         }
 
+        try {
+            if (unshadow_package_events(package_skin, mod, game, mod.name)) ++changed_banks;
+        } catch (std::exception const& e) {
+            logw("Sound events of {} left as they are: {}", mod.name, e.what());
+            error::stack().clear();
+        }
         try {
             if (restore_sound_layers(package_skin, *game_skin, mod, game, mod.name)) ++changed_banks;
         } catch (std::exception const& e) {
