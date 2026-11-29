@@ -1101,9 +1101,24 @@ namespace {
             auto changed = false;
             for (auto const action : *wanted) {
                 if (std::find(actions->begin(), actions->end(), action) != actions->end()) continue;
-                // An action only plays when it is loaded by the time the event's bank is
+                // An action only plays when one of the skin's banks holds it, and what it plays too. Wwise
+                // looks actions and their targets up by id when the event is posted, by which time all the
+                // skin's banks are loaded, whichever order they load in.
                 auto const loaded = package_banks.actions.find(action);
-                if (loaded == package_banks.actions.end() || loaded->second > bank_index) return std::nullopt;
+                if (loaded == package_banks.actions.end()) return std::nullopt;
+                auto const& action_bank = package_banks.banks[loaded->second].bank;
+                auto const object = std::find_if(action_bank.objects.begin(), action_bank.objects.end(),
+                                                 [&](auto const& o) { return o.type == 3 && o.id == action; });
+                if (object == action_bank.objects.end() || object->body.size() < 6) return std::nullopt;
+                auto type = std::uint16_t{};
+                auto target = std::uint32_t{};
+                std::memcpy(&type, object->body.data(), 2);
+                std::memcpy(&target, object->body.data() + 2, 4);
+                constexpr auto ACTION_PLAY = std::uint16_t{0x0403};  // others (Stop...) may aim at global buses
+                auto const target_loaded = type != ACTION_PLAY || std::any_of(package_banks.banks.begin(), package_banks.banks.end(), [&](auto const& s) {
+                    return std::any_of(s.bank.objects.begin(), s.bank.objects.end(), [&](auto const& o) { return o.id == target; });
+                });
+                if (!target_loaded) return std::nullopt;
                 actions->push_back(action);
                 changed = true;
             }
@@ -1111,14 +1126,34 @@ namespace {
             return std::vector<Edit>{Edit{bank_index, object_index, std::move(*actions)}};
         };
 
+        // The requests to look at: every event either skin lists, under any of the game skin's tags,
+        // asked under each base tag. Bank units' event lists go stale (an event the skin's bank holds may
+        // be missing from them), so they only name candidates; the banks decide.
+        auto requests = std::vector<EventName>{};
+        {
+            auto seen = std::unordered_set<std::string>{};
+            for (auto const* names : {&real.events, &package.events}) {
+                for (auto const& name : *names) {
+                    auto const parts = split_event(name);
+                    if (!parts || !tagged(real.tags, parts->tag)) continue;
+                    for (auto const& base_tag : base_tags) {
+                        auto request = EventName{parts->kind, base_tag, parts->rest};
+                        if (seen.insert(lower(request.kind + "_" + request.tag + "_" + request.rest)).second) {
+                            requests.push_back(std::move(request));
+                        }
+                    }
+                }
+            }
+        }
+
         auto restored = std::size_t{};
         auto done = std::unordered_set<std::string>{};
-        for (auto const& name : real.events) {
-            auto const parts = split_event(name);
-            if (!parts || !tagged(base_tags, parts->tag)) continue;
-            // Two layers: the game's skin lists the request under the base tag and under a skin tag
+        for (auto const& request : requests) {
+            auto const* parts = &request;
+            // Two layers: the game's skin answers the request under the base tag and under a skin tag
             auto const two_layers = std::any_of(skin_tags.begin(), skin_tags.end(), [&](auto const& skin_tag) {
-                return listed.contains(lower(parts->kind + "_" + skin_tag + "_" + parts->rest));
+                auto const name = parts->kind + "_" + skin_tag + "_" + parts->rest;
+                return listed.contains(lower(name)) || real_banks.actions_of(wwise_id(name)).has_value();
             });
             if (!two_layers) continue;
             auto const group = lower(parts->kind.substr(parts->kind.find('_')) + "_" + parts->tag + "_" + parts->rest);
