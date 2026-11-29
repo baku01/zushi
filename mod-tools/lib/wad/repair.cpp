@@ -745,59 +745,99 @@ namespace {
 
     // Effect filters written for the skin's own name, matched to the name the package gives it: every
     // emitter is drawn for the package's name exactly when the game draws it for the skin's, and for the
-    // skin's own name exactly as before.
-    auto match_effect_filters(PropFile& file, std::string const& real, std::string const& package) -> std::size_t {
+    // skin's own name and the champion's other skins (*others*) exactly as before. These files are loaded
+    // for every player of the champion, so one who owns the real skin keeps seeing it as the game draws it.
+    //
+    // Whether a keywordsRequired list of several names wants any of them or all of them is not known, so
+    // a required list is never given a second name: an effect only the skin draws gets its requirement
+    // removed and every other skin of the champion excluded instead. Excluded lists want none of their
+    // names (the game's own lists exclude several skins at once). Every change is checked under both
+    // readings of keywordsRequired, and undone unless both agree with the game's.
+    auto match_effect_filters(PropFile& file, std::string const& real, std::string const& package,
+                              std::vector<std::string> const& others) -> std::size_t {
         auto changes = std::size_t{};
         auto names = [](Node const* list, std::string const& name) {
             return list && std::any_of(list->items.begin(), list->items.end(), [&](Node const& item) {
                        return same_text(item.raw, name);
                    });
         };
-        auto drawn = [&](Node const* required, Node const* excluded, std::string const& name) {
-            return (!required || required->items.empty() || names(required, name)) && !names(excluded, name);
-        };
-        auto rename = [](Node* list, std::string const& from, std::string const& to) {
-            for (auto& item : list->items) {
-                if (same_text(item.raw, from)) item.raw = to;
-            }
-        };
-        auto filter = [&](std::vector<Field>& fields) {
-            auto* required = (Node*)nullptr;
-            auto* excluded = (Node*)nullptr;
+        auto lists = [](std::vector<Field>& fields) {
+            auto result = std::pair<Node*, Node*>{};
             for (auto& field : fields) {
                 auto& list = field.value;
                 if ((list.type != T_LIST && list.type != T_LIST2) || list.elem != T_STRING) continue;
-                if (field.name == F_KEYWORDS_REQUIRED) required = &list;
-                if (field.name == F_KEYWORDS_EXCLUDED) excluded = &list;
+                if (field.name == F_KEYWORDS_REQUIRED) result.first = &list;
+                if (field.name == F_KEYWORDS_EXCLUDED) result.second = &list;
             }
+            return result;
+        };
+        // Drawn for *name*, reading a required list as any of its names or as all of them
+        auto drawn = [&](std::vector<Field>& fields, std::string const& name, bool all) {
+            auto const [required, excluded] = lists(fields);
+            auto const required_ok =
+                !required || required->items.empty() ||
+                (all ? std::all_of(required->items.begin(), required->items.end(),
+                                   [&](Node const& item) { return same_text(item.raw, name); })
+                     : names(required, name));
+            return required_ok && !names(excluded, name);
+        };
+        auto filter = [&](std::vector<Field>& fields) {
+            auto const [required, excluded] = lists(fields);
             if (!required && !excluded) return;
-            auto const wanted = drawn(required, excluded, real);
-            if (drawn(required, excluded, package) == wanted) return;
-            auto const before = std::pair{required ? required->items : std::vector<Node>{},
-                                          excluded ? excluded->items : std::vector<Node>{}};
-            // Only what the package's name gets changes: these files are loaded for every player of the
-            // champion, and one who owns the real skin must keep seeing it as the game draws it.
+            if (drawn(fields, package, false) == drawn(fields, real, false) &&
+                drawn(fields, package, true) == drawn(fields, real, true)) {
+                return;
+            }
+            auto const wanted = drawn(fields, real, false);
+            auto const before = fields;
+            auto add_excluded = [&](std::string const& name) {
+                auto [req, exc] = lists(fields);
+                if (names(exc, name)) return;
+                if (!exc) {
+                    auto list = Node{.type = req ? req->type : (std::uint8_t)T_LIST, .elem = T_STRING};
+                    fields.push_back(Field{.name = F_KEYWORDS_EXCLUDED, .value = std::move(list)});
+                    exc = lists(fields).second;
+                }
+                exc->items.push_back(Node{.type = T_STRING, .raw = name});
+            };
             if (wanted) {
                 // The skin's own effect: drawn for the package's name too
                 if (names(excluded, package)) {
                     std::erase_if(excluded->items, [&](Node const& item) { return same_text(item.raw, package); });
                 }
-                if (required && !required->items.empty() && !names(required, package)) {
-                    required->items.push_back(Node{.type = T_STRING, .raw = package});
+                auto const only_real = required && !required->items.empty() &&
+                                       std::all_of(required->items.begin(), required->items.end(),
+                                                   [&](Node const& item) { return same_text(item.raw, real); });
+                if (only_real) {
+                    std::erase_if(fields, [](Field const& field) { return field.name == F_KEYWORDS_REQUIRED; });
+                    for (auto const& other : others) {
+                        if (!same_text(other, real) && !same_text(other, package)) add_excluded(other);
+                    }
                 }
             } else if (excluded) {
                 // An effect hidden for the skin (the base effects it replaces): hidden for the package too
-                excluded->items.push_back(Node{.type = T_STRING, .raw = package});
+                add_excluded(package);
             } else if (names(required, package)) {
                 // An effect drawn only for the base skin, whose name the package took: required of a name
                 // no skin has instead (an emptied list would draw it for everyone)
-                rename(required, package, "zushi:hidden:" + package);
+                for (auto& item : required->items) {
+                    if (same_text(item.raw, package)) item.raw = "zushi:hidden:" + package;
+                }
             }
-            if (drawn(required, excluded, package) == wanted && drawn(required, excluded, real) == wanted) {
+            auto original = before;
+            auto agrees = true;
+            for (auto const all : {false, true}) {
+                agrees = agrees && drawn(fields, package, all) == drawn(original, real, all) &&
+                         drawn(fields, real, all) == drawn(original, real, all);
+                for (auto const& other : others) {
+                    if (same_text(other, real) || same_text(other, package)) continue;
+                    agrees = agrees && drawn(fields, other, all) == drawn(original, other, all);
+                }
+            }
+            if (agrees) {
                 ++changes;
             } else {
-                if (required) required->items = before.first;
-                if (excluded) excluded->items = before.second;
+                fields = before;
             }
         };
         auto visit = [&](auto& self, Node& node) -> void {
@@ -1190,9 +1230,29 @@ auto wad::fix_rebased_skins(Index& mod, Index const& game) -> std::size_t {
         auto const real_name = string_of(game_skin->fields, F_SKIN_NAME);
         auto const package_name = string_of(package_skin.fields, F_SKIN_NAME);
         if (!real_name.empty() && !package_name.empty() && !same_text(real_name, package_name)) {
+            // The names of the champion's other skins, from the game's DATA/Characters/<champion>/Skins
+            auto others = std::vector<std::string>{};
+            {
+                auto const champion = package_bin->mount.substr(0, package_bin->mount.find('.'));
+                auto const game_wad = game.mounts.find(package_bin->mount);
+                for (int number = 0; game_wad != game.mounts.end() && number != 1000; ++number) {
+                    auto const path = hash::Xxh64(fmt::format("data/characters/{}/skins/skin{}.bin", champion, number));
+                    if (!game_wad->second.archive.entries.contains(path)) continue;
+                    auto const* bin = bins.load(path);
+                    if (!bin) continue;
+                    for (auto const& object : bin->file.objects) {
+                        if (object.cls != CLS_SKIN_DATA) continue;
+                        auto name = string_of(object.fields, F_SKIN_NAME);
+                        if (name.empty()) name = champion;  // the game then uses the character's name
+                        if (std::none_of(others.begin(), others.end(), [&](auto const& n) { return same_text(n, name); })) {
+                            others.push_back(std::move(name));
+                        }
+                    }
+                }
+            }
             auto filters = std::size_t{};
             for (auto* bin : loaded) {
-                if (auto const count = match_effect_filters(bin->file, real_name, package_name)) {
+                if (auto const count = match_effect_filters(bin->file, real_name, package_name, others)) {
                     bin->changed = true;
                     filters += count;
                 }
