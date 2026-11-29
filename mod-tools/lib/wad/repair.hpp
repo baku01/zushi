@@ -21,7 +21,9 @@ namespace lol::wad {
     // the game's own .bin of the skin it comes from, whose data was written for that skin's identity:
     //  - effect emitters filtered on the skin's name (keywordsRequired/keywordsExcluded) no longer
     //    match it, so the skin's effects vanish (Super Galaxy Rumble's E) and base effects meant to
-    //    be hidden show on top of them. The filters are extended to the package's name, the skin's own name keeping its effects;
+    //    be hidden show on top of them. The filters are made to draw for the package's name, the skin's own name and the champion's
+    //    other skins keeping exactly what the game draws for them (required lists are never given a
+    //    second name: whether the game wants any or all of their names is unknown);
     //  - sounds the game's skin plays in two layers, the base tag's and the skin tag's, lose the
     //    base layer once the tags are merged (Odyssey Jinx's attacks). Only events the game's skin
     //    lists under both tags are restored, together with their Stop events.
