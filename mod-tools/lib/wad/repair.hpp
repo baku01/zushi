@@ -13,4 +13,19 @@ namespace lol::wad {
     //
     // Returns the number of .bin files that were changed.
     auto repair_outdated_bins(Index& mod, Index const& game) -> std::size_t;
+
+    // Fixes what goes missing when a skin is packaged to play as the base skin (LeagueSkins/Rose).
+    //
+    // Such a package ships a skin0.bin that takes the base skin's identity (championSkinName, sound
+    // tags: the game treats a skin0 holding another skin's identity as a skinhack) but still loads
+    // the game's own .bin of the skin it comes from, whose data was written for that skin's identity:
+    //  - effect emitters filtered on the skin's name (keywordsRequired/keywordsExcluded) no longer
+    //    match it, so the skin's effects vanish (Super Galaxy Rumble's E) and base effects meant to
+    //    be hidden show on top of them. The filters are extended to the package's name, the skin's own name keeping its effects;
+    //  - sounds the game's skin plays in two layers, the base tag's and the skin tag's, lose the
+    //    base layer once the tags are merged (Odyssey Jinx's attacks). Only events the game's skin
+    //    lists under both tags are restored, together with their Stop events.
+    // The skin a package comes from is the one its skin data names as its own (objectPath), so
+    // nothing here is tied to a champion. Returns the number of files changed.
+    auto fix_rebased_skins(Index& mod, Index const& game) -> std::size_t;
 }

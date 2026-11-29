@@ -1,10 +1,13 @@
 #include <error.hpp>
 #include <hash/xxh64.hpp>
 #include <io/file.hpp>
+#include <log.hpp>
 #include <wad/repair.hpp>
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
+#include <map>
 #include <optional>
 #include <regex>
 #include <stdexcept>
@@ -70,6 +73,7 @@ namespace {
         std::uint32_t cls = 0;      // pointer/embed class; 0 is a null pointer
         std::vector<Node> items;    // list items, option value, map keys and values interleaved
         std::vector<Field> fields;  // pointer/embed fields
+        std::uint8_t width = 4;     // hash: 4 bytes, or 8 in newer files (which don't say which)
     };
 
     struct Field {
@@ -94,9 +98,14 @@ namespace {
         using std::runtime_error::runtime_error;
     };
 
+    // Newer files store some Hash values in 8 bytes instead of 4 without saying which. Like
+    // LeagueToolkit's ltk_meta, the width is the one that makes every sized region end where it says:
+    // a list's items share the width its size gives, a map's keys and values the one combination
+    // that fits, and the hashes of a struct are tried 4 bytes first, 8 second, backtracking.
     struct Reader {
         char const* cur;
         char const* end;
+        std::size_t budget = 1u << 16;  // backtracking steps for one file
 
         auto need(std::size_t count) -> void {
             if ((std::size_t)(end - cur) < count) throw ParseError("truncated .bin");
@@ -118,22 +127,58 @@ namespace {
             return result;
         }
 
-        auto fields() -> std::vector<Field> {
-            auto result = std::vector<Field>(num<std::uint16_t>());
-            for (auto& field : result) {
-                field.name = num<std::uint32_t>();
-                field.value = value(num<std::uint8_t>());
-            }
+        // The region of a sized value: [cur, cur + size) of the reader's range.
+        auto region(std::uint32_t size) -> char const* {
+            need(size);
+            return cur + size;
+        }
+
+        auto expect_end(char const* region_end) -> void {
+            if (cur != region_end) throw ParseError("value size mismatch");
+        }
+
+        // A struct's fields, which must end exactly at region_end.
+        auto fields(char const* region_end) -> std::vector<Field> {
+            auto const count = num<std::uint16_t>();
+            auto result = std::vector<Field>{};
+            result.reserve(count);
+            if (!fields_from(result, count, region_end)) throw ParseError("struct size mismatch");
             return result;
         }
 
-        auto value(std::uint8_t type) -> Node {
+        auto fields_from(std::vector<Field>& out, std::size_t left, char const* region_end) -> bool {
+            if (!left) return cur == region_end;
+            auto const start = cur;
+            auto const name = num<std::uint32_t>();
+            auto const type = num<std::uint8_t>();
+            auto const after_type = cur;
+            auto const ambiguous = type == T_HASH || (type == T_OPTION && cur != end && (std::uint8_t)*cur == T_HASH);
+            for (std::uint8_t width : {4, 8}) {
+                if (width == 8 && !ambiguous) break;
+                if (!budget--) throw ParseError("hash width search too long");
+                cur = after_type;
+                try {
+                    out.push_back(Field{.name = name, .value = value(type, width)});
+                } catch (ParseError const&) {
+                    continue;
+                }
+                if (fields_from(out, left - 1, region_end)) return true;
+                out.pop_back();
+            }
+            cur = start;
+            return false;
+        }
+
+        auto value(std::uint8_t type, std::uint8_t width = 4) -> Node {
             auto node = Node{.type = type};
             switch (type) {
                 case T_STRING:
                     node.raw = bytes(num<std::uint16_t>());
                     break;
                 case T_HASH:
+                    node.width = width;
+                    node.num = width == 8 ? num<std::uint64_t>() : num<std::uint32_t>();
+                    break;
                 case T_LINK:
                     node.num = num<std::uint32_t>();
                     break;
@@ -141,32 +186,72 @@ namespace {
                     node.num = num<std::uint64_t>();
                     break;
                 case T_LIST:
-                case T_LIST2:
+                case T_LIST2: {
                     node.elem = num<std::uint8_t>();
-                    num<std::uint32_t>();
-                    node.items.resize(num<std::uint32_t>());
-                    for (auto& item : node.items) item = value(node.elem);
+                    auto const region_end = region(num<std::uint32_t>());
+                    auto const count = num<std::uint32_t>();
+                    auto item_width = std::uint8_t{4};
+                    if (node.elem == T_HASH && count) {
+                        auto const body = (std::size_t)(region_end - cur);
+                        if (body != 4u * count && body != 8u * count) throw ParseError("hash list size mismatch");
+                        item_width = body == 8u * count ? 8 : 4;
+                    }
+                    node.items.resize(count);
+                    for (auto& item : node.items) item = value(node.elem, item_width);
+                    expect_end(region_end);
                     break;
+                }
                 case T_POINTER:
                 case T_EMBED:
                     if ((node.cls = num<std::uint32_t>())) {
-                        num<std::uint32_t>();
-                        node.fields = fields();
+                        auto const region_end = region(num<std::uint32_t>());
+                        node.fields = fields(region_end);
                     }
                     break;
                 case T_OPTION:
                     node.elem = num<std::uint8_t>();
-                    if (num<std::uint8_t>()) node.items.push_back(value(node.elem));
+                    if (num<std::uint8_t>()) node.items.push_back(value(node.elem, width));
                     break;
                 case T_MAP: {
                     node.key = num<std::uint8_t>();
                     node.elem = num<std::uint8_t>();
-                    num<std::uint32_t>();
+                    auto const region_end = region(num<std::uint32_t>());
                     auto const count = num<std::uint32_t>();
-                    for (std::uint32_t i = 0; i != count; ++i) {
-                        node.items.push_back(value(node.key));
-                        node.items.push_back(value(node.elem));
+                    auto const body = cur;
+                    auto read = [&](std::uint8_t key_width, std::uint8_t value_width) -> std::optional<std::vector<Node>> {
+                        cur = body;
+                        auto items = std::vector<Node>{};
+                        try {
+                            for (std::uint32_t i = 0; i != count; ++i) {
+                                items.push_back(value(node.key, key_width));
+                                items.push_back(value(node.elem, value_width));
+                            }
+                        } catch (ParseError const&) {
+                            return std::nullopt;
+                        }
+                        if (cur != region_end) return std::nullopt;
+                        return items;
+                    };
+                    auto items = read(4, 4);
+                    if (!items && (node.key == T_HASH || node.elem == T_HASH)) {
+                        // The one other combination that fits; none or two of them is no answer
+                        auto found = std::optional<std::vector<Node>>{};
+                        auto end_at = cur;
+                        for (auto [k, v] : {std::pair<std::uint8_t, std::uint8_t>{4, 8}, {8, 4}, {8, 8}}) {
+                            if ((k == 8 && node.key != T_HASH) || (v == 8 && node.elem != T_HASH)) continue;
+                            if (!budget--) throw ParseError("hash width search too long");
+                            if (auto other = read(k, v)) {
+                                if (found) throw ParseError("ambiguous hash widths in a map");
+                                found = std::move(other);
+                                end_at = cur;
+                            }
+                        }
+                        items = std::move(found);
+                        cur = end_at;
                     }
+                    if (!items) throw ParseError("map size mismatch");
+                    node.items = std::move(*items);
+                    cur = region_end;
                     break;
                 }
                 default:
@@ -214,6 +299,12 @@ namespace {
                     out += node.raw;
                     break;
                 case T_HASH:
+                    if (node.width == 8) {
+                        num((std::uint64_t)node.num);
+                    } else {
+                        num((std::uint32_t)node.num);
+                    }
+                    break;
                 case T_LINK:
                     num((std::uint32_t)node.num);
                     break;
@@ -273,8 +364,7 @@ namespace {
             reader.need(size);
             auto sub = Reader{reader.cur, reader.cur + size};
             auto object = Object{.cls = cls, .path = sub.num<std::uint32_t>()};
-            object.fields = sub.fields();
-            if (sub.cur != sub.end) throw ParseError("object size mismatch");
+            object.fields = sub.fields(sub.end);
             reader.cur = sub.end;
             file.objects.push_back(std::move(object));
         }
@@ -509,4 +599,616 @@ auto wad::repair_outdated_bins(Index& mod, Index const& game) -> std::size_t {
         }
     }
     return repaired;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Skins packaged to play as the base skin (fix_rebased_skins)
+
+namespace {
+    // The lower-case FNV-1a hash a .bin stores class and field names as.
+    constexpr auto fnv1a(std::string_view name) noexcept -> std::uint32_t {
+        auto value = std::uint32_t{0x811C9DC5};
+        for (char c : name) {
+            value ^= (std::uint8_t)(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+            value *= 0x01000193u;
+        }
+        return value;
+    }
+
+    constexpr std::uint32_t CLS_SKIN_DATA = fnv1a("SkinCharacterDataProperties");
+    constexpr std::uint32_t F_OBJECT_PATH = fnv1a("objectPath");
+    constexpr std::uint32_t F_SKIN_NAME = fnv1a("championSkinName");
+    constexpr std::uint32_t F_AUDIO = fnv1a("skinAudioProperties");
+    constexpr std::uint32_t F_TAGS = fnv1a("tagEventList");
+    constexpr std::uint32_t F_BANK_UNITS = fnv1a("bankUnits");
+    constexpr std::uint32_t F_BANK_PATH = fnv1a("bankPath");
+    constexpr std::uint32_t F_EVENTS = fnv1a("events");
+    constexpr std::uint32_t F_KEYWORDS_REQUIRED = fnv1a("keywordsRequired");
+    constexpr std::uint32_t F_KEYWORDS_EXCLUDED = fnv1a("keywordsExcluded");
+    // As the game's own files store them (CommunityDragon's hashes.binfields/bintypes agree)
+    static_assert(CLS_SKIN_DATA == 0x9b67e9f6 && F_SKIN_NAME == 0x2d78c328 && F_OBJECT_PATH == 0x1d369c29);
+    static_assert(F_KEYWORDS_REQUIRED == 0x14435bb0 && F_KEYWORDS_EXCLUDED == 0xc178fac7 && F_TAGS == 0xd65bac4d);
+
+    auto lower(std::string str) -> std::string {
+        for (auto& c : str) c = (char)std::tolower((unsigned char)c);
+        return str;
+    }
+
+    auto same_text(std::string_view a, std::string_view b) -> bool {
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+                   return std::tolower((unsigned char)x) == std::tolower((unsigned char)y);
+               });
+    }
+
+    auto find_field(std::vector<Field> const& fields, std::uint32_t name) -> Node const* {
+        for (auto const& field : fields) {
+            if (field.name == name) return &field.value;
+        }
+        return nullptr;
+    }
+
+    auto string_of(std::vector<Field> const& fields, std::uint32_t name) -> std::string {
+        auto const node = find_field(fields, name);
+        return node && node->type == T_STRING ? node->raw : std::string{};
+    }
+
+    auto strings_of(Node const* node) -> std::vector<std::string> {
+        auto result = std::vector<std::string>{};
+        if (!node || (node->type != T_LIST && node->type != T_LIST2) || node->elem != T_STRING) return result;
+        for (auto const& item : node->items) result.push_back(item.raw);
+        return result;
+    }
+
+    // The sound setup of a skin: its tags, and per bank unit the banks it loads and the events it lists.
+    struct SkinAudio {
+        std::vector<std::string> tags;
+        std::vector<std::string> bank_paths;  // every unit's, in load order
+        std::vector<std::string> events;
+    };
+
+    auto audio_of(Object const& skin) -> SkinAudio {
+        auto result = SkinAudio{};
+        auto const audio = find_field(skin.fields, F_AUDIO);
+        if (!audio || audio->type != T_EMBED) return result;
+        result.tags = strings_of(find_field(audio->fields, F_TAGS));
+        auto const units = find_field(audio->fields, F_BANK_UNITS);
+        if (!units) return result;
+        for (auto const& unit : units->items) {
+            if (unit.type != T_EMBED && unit.type != T_POINTER) continue;
+            for (auto& path : strings_of(find_field(unit.fields, F_BANK_PATH))) result.bank_paths.push_back(path);
+            for (auto& event : strings_of(find_field(unit.fields, F_EVENTS))) result.events.push_back(event);
+        }
+        return result;
+    }
+
+    // A .bin loaded for the fix: from the mod when it ships it, otherwise the game's.
+    struct LoadedBin {
+        std::string mount;
+        hash::Xxh64 path;
+        Mounted const* game_mount = nullptr;  // where the game keeps it; null when the mod ships it
+        PropFile file;
+        bool changed = false;
+    };
+
+    struct BinSet {
+        Index& mod;
+        Index const& game;
+        std::deque<LoadedBin> bins;  // deque: pointers into it stay valid
+
+        // The bin at *path*: the mod's own copy if it has one, else the game's. Null when unreadable.
+        auto load(hash::Xxh64 path) -> LoadedBin* {
+            for (auto& bin : bins) {
+                if (bin.path == path) return &bin;
+            }
+            for (auto const* index : {(Index const*)&mod, &game}) {
+                for (auto const& [mount_name, mounted] : index->mounts) {
+                    auto const entry = mounted.archive.entries.find(path);
+                    if (entry == mounted.archive.entries.end()) continue;
+                    auto const bytes = prop_bytes(entry->second);
+                    if (!bytes) return nullptr;
+                    auto bin = LoadedBin{.mount = mount_name, .path = path};
+                    try {
+                        bin.file = parse(*bytes);
+                    } catch (ParseError const&) {
+                        return nullptr;
+                    }
+                    // Only a file this code can write back byte for byte is ever changed
+                    if (serialize(bin.file) != *bytes) return nullptr;
+                    bin.game_mount = index == &game ? &mounted : nullptr;
+                    bins.push_back(std::move(bin));
+                    return &bins.back();
+                }
+            }
+            return nullptr;
+        }
+
+        // Writes every changed bin into the mod, the game's ones as new entries of the same WAD.
+        auto store() -> std::size_t {
+            auto stored = std::size_t{};
+            for (auto& bin : bins) {
+                if (!bin.changed) continue;
+                auto const out = serialize(bin.file);
+                auto data = EntryData::from_raw(io::Bytes::from_vector(std::vector<char>(out.begin(), out.end())), 0);
+                auto target = mod.mounts.find(bin.mount);
+                if (target == mod.mounts.end()) {
+                    target = mod.mounts
+                                 .emplace(bin.mount,
+                                          Mounted{fs::path("WAD") / bin.game_mount->relpath.filename(), Archive{}})
+                                 .first;
+                }
+                target->second.archive.entries.insert_or_assign(bin.path, std::move(data));
+                ++stored;
+            }
+            return stored;
+        }
+    };
+
+    // Effect filters written for the skin's own name, matched to the name the package gives it: every
+    // emitter is drawn for the package's name exactly when the game draws it for the skin's, and for the
+    // skin's own name exactly as before.
+    auto match_effect_filters(PropFile& file, std::string const& real, std::string const& package) -> std::size_t {
+        auto changes = std::size_t{};
+        auto names = [](Node const* list, std::string const& name) {
+            return list && std::any_of(list->items.begin(), list->items.end(), [&](Node const& item) {
+                       return same_text(item.raw, name);
+                   });
+        };
+        auto drawn = [&](Node const* required, Node const* excluded, std::string const& name) {
+            return (!required || required->items.empty() || names(required, name)) && !names(excluded, name);
+        };
+        auto rename = [](Node* list, std::string const& from, std::string const& to) {
+            for (auto& item : list->items) {
+                if (same_text(item.raw, from)) item.raw = to;
+            }
+        };
+        auto filter = [&](std::vector<Field>& fields) {
+            auto* required = (Node*)nullptr;
+            auto* excluded = (Node*)nullptr;
+            for (auto& field : fields) {
+                auto& list = field.value;
+                if ((list.type != T_LIST && list.type != T_LIST2) || list.elem != T_STRING) continue;
+                if (field.name == F_KEYWORDS_REQUIRED) required = &list;
+                if (field.name == F_KEYWORDS_EXCLUDED) excluded = &list;
+            }
+            if (!required && !excluded) return;
+            auto const wanted = drawn(required, excluded, real);
+            if (drawn(required, excluded, package) == wanted) return;
+            auto const before = std::pair{required ? required->items : std::vector<Node>{},
+                                          excluded ? excluded->items : std::vector<Node>{}};
+            // Only what the package's name gets changes: these files are loaded for every player of the
+            // champion, and one who owns the real skin must keep seeing it as the game draws it.
+            if (wanted) {
+                // The skin's own effect: drawn for the package's name too
+                if (names(excluded, package)) {
+                    std::erase_if(excluded->items, [&](Node const& item) { return same_text(item.raw, package); });
+                }
+                if (required && !required->items.empty() && !names(required, package)) {
+                    required->items.push_back(Node{.type = T_STRING, .raw = package});
+                }
+            } else if (excluded) {
+                // An effect hidden for the skin (the base effects it replaces): hidden for the package too
+                excluded->items.push_back(Node{.type = T_STRING, .raw = package});
+            } else if (names(required, package)) {
+                // An effect drawn only for the base skin, whose name the package took: required of a name
+                // no skin has instead (an emptied list would draw it for everyone)
+                rename(required, package, "zushi:hidden:" + package);
+            }
+            if (drawn(required, excluded, package) == wanted && drawn(required, excluded, real) == wanted) {
+                ++changes;
+            } else {
+                if (required) required->items = before.first;
+                if (excluded) excluded->items = before.second;
+            }
+        };
+        auto visit = [&](auto& self, Node& node) -> void {
+            if ((node.type == T_POINTER || node.type == T_EMBED) && node.cls) {
+                filter(node.fields);
+                for (auto& field : node.fields) self(self, field.value);
+            }
+            for (auto& item : node.items) self(self, item);
+        };
+        for (auto& object : file.objects) {
+            filter(object.fields);
+            for (auto& field : object.fields) visit(visit, field.value);
+        }
+        return changes;
+    }
+
+    // Wwise's 32-bit FNV-1 of the lower-cased name: an event's id.
+    auto wwise_id(std::string_view name) -> std::uint32_t {
+        auto value = std::uint32_t{0x811C9DC5};
+        for (unsigned char c : name) {
+            value *= 0x01000193u;
+            value ^= (unsigned char)std::tolower(c);
+        }
+        return value;
+    }
+
+    // A sound bank, kept as its chunks; only the HIRC objects are split out.
+    struct Bank {
+        struct Object {
+            std::uint8_t type = 0;
+            std::uint32_t id = 0;
+            std::string body;
+        };
+        std::uint32_t version = 0;
+        std::vector<std::pair<std::string, std::string>> chunks;  // tag, body; HIRC's body is rebuilt
+        std::vector<Object> objects;
+        bool changed = false;
+
+        static auto parse(std::string_view data) -> std::optional<Bank> {
+            auto bank = Bank{};
+            auto has_hirc = false;
+            auto pos = std::size_t{};
+            while (pos != data.size()) {
+                if (data.size() - pos < 8) return std::nullopt;
+                auto size = std::uint32_t{};
+                std::memcpy(&size, data.data() + pos + 4, 4);
+                if (data.size() - pos - 8 < size) return std::nullopt;
+                auto const tag = std::string(data.substr(pos, 4));
+                auto const body = data.substr(pos + 8, size);
+                if (tag == "BKHD" && size >= 4) std::memcpy(&bank.version, body.data(), 4);
+                if (tag == "HIRC") {
+                    if (has_hirc || size < 4) return std::nullopt;
+                    has_hirc = true;
+                    auto count = std::uint32_t{};
+                    std::memcpy(&count, body.data(), 4);
+                    auto at = std::size_t{4};
+                    for (std::uint32_t i = 0; i != count; ++i) {
+                        if (body.size() - at < 9) return std::nullopt;
+                        auto object = Object{.type = (std::uint8_t)body[at]};
+                        auto object_size = std::uint32_t{};
+                        std::memcpy(&object_size, body.data() + at + 1, 4);
+                        if (object_size < 4 || body.size() - at - 5 < object_size) return std::nullopt;
+                        std::memcpy(&object.id, body.data() + at + 5, 4);
+                        object.body = std::string(body.substr(at + 9, object_size - 4));
+                        bank.objects.push_back(std::move(object));
+                        at += 5 + object_size;
+                    }
+                    if (at != body.size()) return std::nullopt;
+                }
+                bank.chunks.emplace_back(tag, tag == "HIRC" ? std::string{} : std::string(body));
+                pos += 8 + size;
+            }
+            if (!has_hirc || !bank.version) return std::nullopt;
+            return bank;
+        }
+
+        auto serialize() const -> std::string {
+            auto out = std::string{};
+            auto put = [&out](std::uint32_t value) { out.append((char const*)&value, 4); };
+            for (auto const& [tag, body] : chunks) {
+                out += tag;
+                if (tag != "HIRC") {
+                    put((std::uint32_t)body.size());
+                    out += body;
+                    continue;
+                }
+                auto const slot = out.size();
+                put(0);
+                put((std::uint32_t)objects.size());
+                for (auto const& object : objects) {
+                    out += (char)object.type;
+                    put((std::uint32_t)object.body.size() + 4);
+                    put(object.id);
+                    out += object.body;
+                }
+                auto const size = (std::uint32_t)(out.size() - slot - 4);
+                std::memcpy(out.data() + slot, &size, 4);
+            }
+            return out;
+        }
+
+        // An event's actions. Banks after version 122 count them with Wwise's variable-length integer.
+        auto actions(Object const& event) const -> std::optional<std::vector<std::uint32_t>> {
+            auto const& body = event.body;
+            auto count = std::uint64_t{};
+            auto at = std::size_t{};
+            if (version <= 122) {
+                if (body.size() < 4) return std::nullopt;
+                count = (std::uint8_t)body[0] | (std::uint8_t)body[1] << 8 | (std::uint8_t)body[2] << 16 |
+                        (std::uint64_t)(std::uint8_t)body[3] << 24;
+                at = 4;
+            } else {
+                for (;; ++at) {
+                    if (at == body.size() || at == 5) return std::nullopt;
+                    count = count << 7 | ((std::uint8_t)body[at] & 0x7F);
+                    if (!((std::uint8_t)body[at] & 0x80)) break;
+                }
+                ++at;
+            }
+            if (body.size() != at + count * 4) return std::nullopt;
+            auto result = std::vector<std::uint32_t>(count);
+            std::memcpy(result.data(), body.data() + at, count * 4);
+            return result;
+        }
+
+        auto set_actions(Object& event, std::vector<std::uint32_t> const& list) const -> void {
+            auto body = std::string{};
+            if (version <= 122) {
+                auto const count = (std::uint32_t)list.size();
+                body.append((char const*)&count, 4);
+            } else {
+                auto groups = std::string{};
+                auto value = list.size();
+                groups += (char)(value & 0x7F);
+                while (value >>= 7) groups += (char)((value & 0x7F) | 0x80);
+                body.append(groups.rbegin(), groups.rend());
+            }
+            body.append((char const*)list.data(), list.size() * 4);
+            event.body = std::move(body);
+        }
+    };
+
+    // The banks a skin loads, in its load order, and which event and actions each request finds.
+    struct LoadedBanks {
+        struct Source {
+            std::string path;
+            EntryData* mod_entry = nullptr;  // the mod's own file: the only kind ever changed
+            Bank bank;
+        };
+        std::vector<Source> banks;
+        std::unordered_map<std::uint32_t, std::pair<std::size_t, std::size_t>> events;  // id -> bank, object
+        std::unordered_map<std::uint32_t, std::size_t> actions;                        // id -> first bank
+
+        static auto load(std::vector<std::string> const& paths, Index& mod, Index const& game, bool from_mod)
+            -> LoadedBanks {
+            auto result = LoadedBanks{};
+            for (auto const& path : paths) {
+                auto const name = hash::Xxh64(path);
+                auto const* data = (EntryData const*)nullptr;
+                auto* mod_entry = (EntryData*)nullptr;
+                if (from_mod) {
+                    for (auto& [_, mounted] : mod.mounts) {
+                        if (auto i = mounted.archive.entries.find(name); i != mounted.archive.entries.end()) {
+                            data = mod_entry = &i->second;
+                            break;
+                        }
+                    }
+                }
+                if (!data) {
+                    for (auto const& [_, mounted] : game.mounts) {
+                        if (auto i = mounted.archive.entries.find(name); i != mounted.archive.entries.end()) {
+                            data = &i->second;
+                            break;
+                        }
+                    }
+                }
+                if (!data) continue;
+                auto bank = std::optional<Bank>{};
+                try {
+                    auto const bytes = data->into_decompressed().bytes();
+                    auto const view = std::string_view(bytes.data(), bytes.size());
+                    if (!view.starts_with("BKHD")) continue;
+                    bank = Bank::parse(view);
+                    // Only a bank this code can write back byte for byte is ever changed
+                    if (bank && mod_entry && bank->serialize() != view) mod_entry = nullptr;
+                } catch (std::exception const&) {
+                    error::stack().clear();
+                    continue;
+                }
+                if (!bank) continue;
+                auto const index = result.banks.size();
+                for (std::size_t i = 0; i != bank->objects.size(); ++i) {
+                    auto const& object = bank->objects[i];
+                    if (object.type == 4) result.events.try_emplace(object.id, index, i);
+                    if (object.type == 3) result.actions.try_emplace(object.id, index);
+                }
+                result.banks.push_back(Source{.path = path, .mod_entry = mod_entry, .bank = std::move(*bank)});
+            }
+            return result;
+        }
+
+        auto actions_of(std::uint32_t event) const -> std::optional<std::vector<std::uint32_t>> {
+            auto const i = events.find(event);
+            if (i == events.end()) return std::nullopt;
+            auto const& bank = banks[i->second.first].bank;
+            return bank.actions(bank.objects[i->second.second]);
+        }
+    };
+
+    // Play_sfx_<tag>_<rest>: the event's kind (Play_sfx), tag and rest; nullopt for other names.
+    struct EventName {
+        std::string kind;
+        std::string tag;
+        std::string rest;
+    };
+
+    auto split_event(std::string const& name) -> std::optional<EventName> {
+        auto const first = name.find('_');
+        auto const second = first == std::string::npos ? first : name.find('_', first + 1);
+        auto const third = second == std::string::npos ? second : name.find('_', second + 1);
+        if (third == std::string::npos || third == second + 1 || third + 1 == name.size()) return std::nullopt;
+        return EventName{name.substr(0, second), name.substr(second + 1, third - second - 1), name.substr(third + 1)};
+    }
+
+    // Gives back the base layer of the requests the game's skin answers with two layers (base tag and
+    // skin tag) when the package answers them with the skin's layer only. Returns the events changed.
+    auto restore_sound_layers(Object const& package_skin, Object const& game_skin, Index& mod, Index const& game,
+                              std::string const& mod_name) -> std::size_t {
+        auto const package = audio_of(package_skin);
+        auto const real = audio_of(game_skin);
+        auto const tagged = [](std::vector<std::string> const& tags, std::string const& tag) {
+            return std::any_of(tags.begin(), tags.end(), [&](auto const& t) { return same_text(t, tag); });
+        };
+        auto base_tags = std::vector<std::string>{};
+        auto skin_tags = std::vector<std::string>{};
+        for (auto const& tag : real.tags) (tagged(package.tags, tag) ? base_tags : skin_tags).push_back(tag);
+        if (base_tags.empty() || skin_tags.empty()) return 0;
+
+        auto listed = std::unordered_set<std::string>{};
+        for (auto const& event : real.events) listed.insert(lower(event));
+        auto const real_banks = LoadedBanks::load(real.bank_paths, mod, game, false);
+        auto package_banks = LoadedBanks::load(package.bank_paths, mod, game, true);
+
+        // What the package must add to one event so it plays what the game's skin plays under the base
+        // tag. Empty when nothing is missing; nullopt when it can't be done safely.
+        struct Edit {
+            std::size_t bank;
+            std::size_t object;
+            std::vector<std::uint32_t> actions;
+        };
+        auto edit_for = [&](std::string const& base_name) -> std::optional<std::vector<Edit>> {
+            auto const id = wwise_id(base_name);
+            auto const wanted = real_banks.actions_of(id);
+            if (!wanted) return std::vector<Edit>{};  // the game's skin doesn't answer it under the base tag
+            auto const found = package_banks.events.find(id);
+            if (found == package_banks.events.end()) return std::nullopt;
+            auto const [bank_index, object_index] = found->second;
+            auto& source = package_banks.banks[bank_index];
+            auto actions = source.bank.actions(source.bank.objects[object_index]);
+            if (!actions || !source.mod_entry) return std::nullopt;
+            auto changed = false;
+            for (auto const action : *wanted) {
+                if (std::find(actions->begin(), actions->end(), action) != actions->end()) continue;
+                // An action only plays when it is loaded by the time the event's bank is
+                auto const loaded = package_banks.actions.find(action);
+                if (loaded == package_banks.actions.end() || loaded->second > bank_index) return std::nullopt;
+                actions->push_back(action);
+                changed = true;
+            }
+            if (!changed) return std::vector<Edit>{};
+            return std::vector<Edit>{Edit{bank_index, object_index, std::move(*actions)}};
+        };
+
+        auto restored = std::size_t{};
+        auto done = std::unordered_set<std::string>{};
+        for (auto const& name : real.events) {
+            auto const parts = split_event(name);
+            if (!parts || !tagged(base_tags, parts->tag)) continue;
+            // Two layers: the game's skin lists the request under the base tag and under a skin tag
+            auto const two_layers = std::any_of(skin_tags.begin(), skin_tags.end(), [&](auto const& skin_tag) {
+                return listed.contains(lower(parts->kind + "_" + skin_tag + "_" + parts->rest));
+            });
+            if (!two_layers) continue;
+            auto const group = lower(parts->kind.substr(parts->kind.find('_')) + "_" + parts->tag + "_" + parts->rest);
+            if (!done.insert(group).second) continue;
+            // A layer that plays has to stop too: its Play and its Stop are restored together or not at all
+            auto const media = parts->kind.substr(parts->kind.find('_') + 1);
+            auto edits = std::vector<Edit>{};
+            auto possible = true;
+            for (auto const* verb : {"Play", "Stop"}) {
+                auto const edit = edit_for(std::string(verb) + "_" + media + "_" + parts->tag + "_" + parts->rest);
+                if (!edit) {
+                    possible = false;
+                    break;
+                }
+                edits.insert(edits.end(), edit->begin(), edit->end());
+            }
+            if (!possible || edits.empty()) continue;
+            for (auto& edit : edits) {
+                auto& source = package_banks.banks[edit.bank];
+                source.bank.set_actions(source.bank.objects[edit.object], edit.actions);
+                source.bank.changed = true;
+                ++restored;
+            }
+        }
+
+        for (auto& source : package_banks.banks) {
+            if (!source.bank.changed) continue;
+            auto const out = source.bank.serialize();
+            auto const check = Bank::parse(out);
+            lol_throw_if_msg(!check || check->objects.size() != source.bank.objects.size(),
+                             "Rewritten sound bank {} doesn't read back",
+                             source.path);
+            *source.mod_entry = EntryData::from_raw(io::Bytes::from_vector(std::vector<char>(out.begin(), out.end())), 0);
+        }
+        if (restored) logi("Restored the base sound layer of {} event(s) in {}", restored, mod_name);
+        return restored;
+    }
+}
+
+auto wad::fix_rebased_skins(Index& mod, Index const& game) -> std::size_t {
+    lol_trace_func(lol_trace_var("{}", mod.name));
+    // The mod's skin data that names another skin as its own: a skin packaged as the base skin
+    struct Rebased {
+        hash::Xxh64 bin;
+        std::size_t object;
+        std::uint32_t source;
+    };
+    auto rebased = std::vector<Rebased>{};
+    for (auto const& [mount_name, mounted] : mod.mounts) {
+        for (auto const& [name, data] : mounted.archive.entries) {
+            auto const bytes = prop_bytes(data);
+            if (!bytes) continue;
+            auto file = PropFile{};
+            try {
+                file = parse(*bytes);
+            } catch (ParseError const&) {
+                continue;
+            }
+            for (std::size_t i = 0; i != file.objects.size(); ++i) {
+                auto const& object = file.objects[i];
+                if (object.cls != CLS_SKIN_DATA) continue;
+                auto const self = find_field(object.fields, F_OBJECT_PATH);
+                if (!self || self->type != T_HASH || self->num == object.path) continue;
+                rebased.push_back(Rebased{name, i, (std::uint32_t)self->num});
+            }
+        }
+    }
+    if (rebased.empty()) return 0;
+
+    auto bins = BinSet{mod, game, {}};
+    auto changed_banks = std::size_t{};
+    for (auto const& skin : rebased) {
+        auto const* package_bin = bins.load(skin.bin);
+        if (!package_bin) continue;
+        // Everything the package's skin data loads: its own bin and, through links, the game's
+        auto loaded = std::vector<LoadedBin*>{bins.load(skin.bin)};
+        for (std::size_t i = 0; i != loaded.size(); ++i) {
+            for (auto const& link : loaded[i]->file.links) {
+                auto* bin = bins.load(hash::Xxh64(link));
+                if (bin && std::find(loaded.begin(), loaded.end(), bin) == loaded.end()) loaded.push_back(bin);
+            }
+        }
+        auto const* game_skin = (Object const*)nullptr;
+        auto find_skin = [&](LoadedBin const* bin) {
+            if (!bin || !bin->game_mount) return;
+            for (auto const& object : bin->file.objects) {
+                if (object.cls == CLS_SKIN_DATA && object.path == skin.source) game_skin = &object;
+            }
+        };
+        for (auto const* bin : loaded) find_skin(bin);
+        if (!game_skin) {
+            // A package that doesn't link the skin's own bin: the game keeps it at
+            // DATA/Characters/<champion>/Skins/Skin<n>.bin, read here for reference only (the package
+            // doesn't load it, so it's never changed)
+            auto champion = package_bin->mount.substr(0, package_bin->mount.find('.'));
+            for (int number = 0; number != 1000 && !game_skin; ++number) {
+                if (fnv1a(fmt::format("characters/{}/skins/skin{}", champion, number)) != skin.source) continue;
+                find_skin(bins.load(hash::Xxh64(fmt::format("data/characters/{}/skins/skin{}.bin", champion, number))));
+            }
+        }
+        if (!game_skin) {
+            logw("Skin data of {} names skin {:#010x} as its own, which the game's files don't hold",
+                 mod.name,
+                 skin.source);
+            continue;
+        }
+        auto const& package_skin = package_bin->file.objects[skin.object];
+
+        auto const real_name = string_of(game_skin->fields, F_SKIN_NAME);
+        auto const package_name = string_of(package_skin.fields, F_SKIN_NAME);
+        if (!real_name.empty() && !package_name.empty() && !same_text(real_name, package_name)) {
+            auto filters = std::size_t{};
+            for (auto* bin : loaded) {
+                if (auto const count = match_effect_filters(bin->file, real_name, package_name)) {
+                    bin->changed = true;
+                    filters += count;
+                }
+            }
+            if (filters) {
+                logi("Matched {} effect filter(s) written for {} to {} in {}", filters, real_name, package_name, mod.name);
+            }
+        }
+
+        try {
+            if (restore_sound_layers(package_skin, *game_skin, mod, game, mod.name)) ++changed_banks;
+        } catch (std::exception const& e) {
+            // The banks are left as the package ships them
+            logw("Sound layers of {} left as they are: {}", mod.name, e.what());
+            error::stack().clear();
+        }
+    }
+    return bins.store() + changed_banks;
 }
