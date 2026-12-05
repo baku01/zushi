@@ -26,8 +26,16 @@ namespace lol::wad {
     //    second name: whether the game wants any or all of their names is unknown);
     //  - sounds the game's skin plays in two layers, the base tag's and the skin tag's, lose the
     //    base layer once the tags are merged (Odyssey Jinx's attacks). Only events the game's skin
-    //    lists under both tags are restored, together with their Stop events.
-    // The skin a package comes from is the one its skin data names as its own (objectPath), so
-    // nothing here is tied to a champion. Returns the number of files changed.
+    //    lists under both tags are restored, together with their Stop events;
+    //  - effect keys only the skin's own effect map holds are played by the server for that skin
+    //    number alone, so the server, which knows the player by the base skin, never plays them
+    //    (Infernal Nasus's E: Nasus_E_Tar_Warning instead of Nasus_E_Warning, ground left as the
+    //    base skin's). The base key the skin leaves as the base skin maps it is given the skin's
+    //    effect when the two are plainly the same effect made for the skin and no data of the skin
+    //    plays the skin's key itself. The skin's map is copied into the package, never changed in
+    //    the game's .bin.
+    // The skin a package comes from is the one its skin data names as its own (objectPath) or, when
+    // it names none, the one whose game .bin it links (Radiant Serpent Sett), so nothing here is
+    // tied to a champion. Returns the number of files changed.
     auto fix_rebased_skins(Index& mod, Index const& game) -> std::size_t;
 }
