@@ -743,6 +743,159 @@ namespace {
         }
     };
 
+    constexpr std::uint32_t F_RESOLVER = fnv1a("mResourceResolver");
+    constexpr std::uint32_t F_RESOURCE_MAP = fnv1a("resourceMap");
+    constexpr std::uint32_t CLS_VFX_SYSTEM = fnv1a("VfxSystemDefinitionData");
+    constexpr std::uint32_t F_PARTICLE_NAME = fnv1a("particleName");
+    constexpr std::uint32_t F_PARTICLE_PATH = fnv1a("particlePath");
+    constexpr std::uint32_t F_COMPLEX_EMITTERS = fnv1a("complexEmitterDefinitionData");
+    constexpr std::uint32_t F_SIMPLE_EMITTERS = fnv1a("simpleEmitterDefinitionData");
+    constexpr std::uint32_t F_EMITTER_NAME = fnv1a("emitterName");
+    constexpr std::uint32_t F_LIFETIME = fnv1a("lifetime");
+    static_assert(F_RESOLVER == 0x62286e7e && F_RESOURCE_MAP == 0xd2f58721 && CLS_VFX_SYSTEM == 0x45cd899f);
+
+    // A skin's effect map (ResourceResolver.resourceMap): effect key -> the effect it plays, by path
+    // hash. Null when the skin has none or it isn't loaded.
+    template <typename Find>
+    auto effect_map(Object const& skin, Find const& find) -> Node const* {
+        auto const link = find_field(skin.fields, F_RESOLVER);
+        if (!link || link->type != T_LINK) return nullptr;
+        auto const* resolver = find((std::uint32_t)link->num);
+        if (!resolver) return nullptr;
+        auto const map = find_field(resolver->fields, F_RESOURCE_MAP);
+        return map && map->type == T_MAP ? map : nullptr;
+    }
+
+    auto effect_entries(Node const* map) -> std::map<std::uint32_t, std::uint32_t> {
+        auto out = std::map<std::uint32_t, std::uint32_t>{};
+        if (!map) return out;
+        for (std::size_t i = 0; i + 1 < map->items.size(); i += 2) {
+            out[(std::uint32_t)map->items[i].num] = (std::uint32_t)map->items[i + 1].num;
+        }
+        return out;
+    }
+
+    // What identifies an effect apart from the skin it's made for: the words of its name without the
+    // champion and skin ones (Nasus_Skin05_E_Tar_Warning: e, tar, warning), its emitters' names, and
+    // whether every emitter stops by itself (has a lifetime).
+    struct EffectShape {
+        std::vector<std::string> words;
+        std::vector<std::string> emitters;
+        bool timed = true;
+    };
+
+    auto effect_shape(Object const& system, std::string const& champion) -> EffectShape {
+        auto shape = EffectShape{};
+        auto const name = lower(string_of(system.fields, F_PARTICLE_NAME));
+        auto const skin_word = std::regex("skin[0-9]+");
+        auto word = std::string{};
+        auto flush = [&] {
+            if (!word.empty() && word != lower(champion) && word != "base" && !std::regex_match(word, skin_word)) {
+                shape.words.push_back(word);
+            }
+            word.clear();
+        };
+        for (char c : name) {
+            if (c == '_') flush();
+            else word += c;
+        }
+        flush();
+        for (auto const field : {F_COMPLEX_EMITTERS, F_SIMPLE_EMITTERS}) {
+            auto const list = find_field(system.fields, field);
+            if (!list) continue;
+            for (auto const& emitter : list->items) {
+                shape.emitters.push_back(lower(string_of(emitter.fields, F_EMITTER_NAME)));
+                if (!find_field(emitter.fields, F_LIFETIME)) shape.timed = false;
+            }
+        }
+        return shape;
+    }
+
+    // The effects the server plays only for the skin itself. The server picks which effect keys to play
+    // by the skin number it knows the player by; for a skin packaged as the base skin that's the base
+    // skin's, so effect keys only the skin's own effect map holds (Infernal Nasus's Nasus_E_Tar_Warning,
+    // played instead of the base skin's Nasus_E_Warning) are never played. A key, or an effect, the skin's
+    // own data names outside its effect map (child effects, persistent effects, missiles) is one the
+    // client plays itself, and is left alone.
+    //
+    // A base key is paired with a key only the skin has when the skin left the base key as the base skin
+    // maps it (it isn't the effect the skin shows), the skin-only effect is the same effect made for the
+    // skin (its name's words hold all of the base effect's, or its emitters are the same and the names
+    // share a word past the ability's), and the pairing is one to one. Effects without a lifetime of their own are never paired with timed ones, which
+    // would never end. Returns base key -> the skin-only effect to play for it.
+    template <typename Find>
+    auto skin_only_effects(std::map<std::uint32_t, std::uint32_t> const& real,
+                           std::map<std::uint32_t, std::uint32_t> const& base,
+                           Find const& find,
+                           std::vector<Object const*> const& loaded_objects,
+                           std::string const& champion) -> std::map<std::uint32_t, std::uint32_t> {
+        auto named = std::unordered_set<std::uint32_t>{};
+        for (auto const* object : loaded_objects) {
+            auto visit = [&](std::uint32_t, Field const& field) {
+                // An effect's own names for itself aren't a use of it
+                if (field.name == F_RESOURCE_MAP || field.name == F_OBJECT_PATH || field.name == F_PARTICLE_NAME ||
+                    field.name == F_PARTICLE_PATH) {
+                    return;
+                }
+                auto each = [&](auto& self, Node const& node) -> void {
+                    if (node.type == T_HASH || node.type == T_LINK) named.insert((std::uint32_t)node.num);
+                    if (node.type == T_STRING) named.insert(fnv1a(node.raw));
+                    if (node.type != T_POINTER && node.type != T_EMBED) {
+                        for (auto const& item : node.items) self(self, item);
+                    }
+                };
+                each(each, field.value);
+            };
+            walk(object->fields, object->cls, visit);
+        }
+        auto shapes = std::unordered_map<std::uint32_t, std::optional<EffectShape>>{};
+        auto shape_of = [&](std::uint32_t path) -> EffectShape const* {
+            auto [it, inserted] = shapes.try_emplace(path);
+            if (inserted) {
+                auto const* object = find(path);
+                if (object && object->cls == CLS_VFX_SYSTEM) it->second = effect_shape(*object, champion);
+            }
+            return it->second ? &*it->second : nullptr;
+        };
+        auto contains = [](std::vector<std::string> const& outer, std::vector<std::string> const& inner) {
+            return std::all_of(inner.begin(), inner.end(), [&](auto const& w) {
+                return std::find(outer.begin(), outer.end(), w) != outer.end();
+            });
+        };
+        auto candidates = std::map<std::uint32_t, std::vector<std::uint32_t>>{};  // base key -> skin keys
+        auto claimed = std::map<std::uint32_t, std::size_t>{};                   // skin key -> base keys
+        for (auto const& [key, path] : base) {
+            auto const kept = real.find(key);
+            if (kept == real.end() || kept->second != path) continue;  // the skin shows its own effect
+            auto const* from = shape_of(path);
+            if (!from || from->words.size() < 2) continue;  // an ability letter alone says too little
+            for (auto const& [skin_key, skin_path] : real) {
+                if (base.contains(skin_key) || named.contains(skin_key) || named.contains(skin_path)) continue;
+                auto const* to = shape_of(skin_path);
+                if (!to || to->words.empty() || to->words.front() != from->words.front()) continue;
+                if (from->timed && !to->timed) continue;
+                auto const shared = std::any_of(from->words.begin() + 1, from->words.end(), [&](auto const& w) {
+                    return std::find(to->words.begin() + 1, to->words.end(), w) != to->words.end();
+                });
+                auto const same_emitters = !from->emitters.empty() && from->emitters == to->emitters && shared;
+                if (!same_emitters && !contains(to->words, from->words)) continue;
+                // A child effect is spawned by its parent effect, not by the server
+                auto const child = [](std::vector<std::string> const& words) {
+                    return std::any_of(words.begin(), words.end(), [](auto const& w) { return w.starts_with("child"); });
+                };
+                if (child(to->words) && !child(from->words)) continue;
+                candidates[key].push_back(skin_key);
+                ++claimed[skin_key];
+            }
+        }
+        auto out = std::map<std::uint32_t, std::uint32_t>{};
+        for (auto const& [key, skin_keys] : candidates) {
+            if (skin_keys.size() != 1 || claimed[skin_keys.front()] != 1) continue;
+            out[key] = real.at(skin_keys.front());
+        }
+        return out;
+    }
+
     // Effect filters written for the skin's own name, matched to the name the package gives it: every
     // emitter is drawn for the package's name exactly when the game draws it for the skin's, and for the
     // skin's own name and the champion's other skins (*others*) exactly as before. These files are loaded
@@ -1289,8 +1442,26 @@ auto wad::fix_rebased_skins(Index& mod, Index const& game) -> std::size_t {
                 auto const& object = file.objects[i];
                 if (object.cls != CLS_SKIN_DATA) continue;
                 auto const self = find_field(object.fields, F_OBJECT_PATH);
-                if (!self || self->type != T_HASH || self->num == object.path) continue;
-                rebased.push_back(Rebased{name, i, (std::uint32_t)self->num});
+                if (self && self->type == T_HASH && self->num != object.path) {
+                    rebased.push_back(Rebased{name, i, (std::uint32_t)self->num});
+                    continue;
+                }
+                // No objectPath of another skin (Radiant Serpent Sett ships none, and repair_outdated_bins
+                // then adds its own): the skin it comes from is the one whose game .bin it links,
+                // DATA/Characters/<champion>/Skins/Skin<n>.bin, when that's another skin
+                auto const champion = lower(mount_name.substr(0, mount_name.find('.')));
+                auto const skin_bin = std::regex("data/characters/([^/]+)/skins/skin([0-9]+)\\.bin");
+                auto sources = std::vector<std::uint32_t>{};
+                for (auto const& link : file.links) {
+                    auto match = std::smatch{};
+                    auto const path = lower(link);
+                    if (!std::regex_match(path, match, skin_bin) || match[1].str() != champion) continue;
+                    auto const source = fnv1a(fmt::format("characters/{}/skins/skin{}", champion, std::stoi(match[2].str())));
+                    if (source != object.path && std::find(sources.begin(), sources.end(), source) == sources.end()) {
+                        sources.push_back(source);
+                    }
+                }
+                if (sources.size() == 1) rebased.push_back(Rebased{name, i, sources.front()});
             }
         }
     }
@@ -1299,7 +1470,7 @@ auto wad::fix_rebased_skins(Index& mod, Index const& game) -> std::size_t {
     auto bins = BinSet{mod, game, {}};
     auto changed_banks = std::size_t{};
     for (auto const& skin : rebased) {
-        auto const* package_bin = bins.load(skin.bin);
+        auto* package_bin = bins.load(skin.bin);
         if (!package_bin) continue;
         // Everything the package's skin data loads: its own bin and, through links, the game's
         auto loaded = std::vector<LoadedBin*>{bins.load(skin.bin)};
@@ -1336,6 +1507,7 @@ auto wad::fix_rebased_skins(Index& mod, Index const& game) -> std::size_t {
         auto const& package_skin = package_bin->file.objects[skin.object];
 
         auto const real_name = string_of(game_skin->fields, F_SKIN_NAME);
+        logi("{} plays {} as the base skin", mod.name, real_name.empty() ? fmt::format("{:#010x}", skin.source) : real_name);
         auto const package_name = string_of(package_skin.fields, F_SKIN_NAME);
         if (!real_name.empty() && !package_name.empty() && !same_text(real_name, package_name)) {
             // The names of the champion's other skins, from the game's DATA/Characters/<champion>/Skins
@@ -1370,14 +1542,117 @@ auto wad::fix_rebased_skins(Index& mod, Index const& game) -> std::size_t {
             }
         }
 
+        // Effects the server plays only for the skin itself, given to the keys it plays for the base skin
+        {
+            auto const champion = lower(package_bin->mount.substr(0, package_bin->mount.find('.')));
+            auto objects = std::unordered_map<std::uint32_t, Object const*>{};
+            for (auto const* bin : loaded) {
+                for (auto const& object : bin->file.objects) objects.try_emplace(object.path, &object);
+            }
+            for (auto const& bin : bins.bins) {
+                for (auto const& object : bin.file.objects) {
+                    if (&object == game_skin) {
+                        for (auto const& o : bin.file.objects) objects.try_emplace(o.path, &o);
+                    }
+                }
+            }
+            auto find = [&](std::uint32_t path) -> Object const* {
+                auto const it = objects.find(path);
+                return it == objects.end() ? nullptr : it->second;
+            };
+            auto loaded_objects = std::vector<Object const*>{};
+            for (auto const& [_, object] : objects) {
+                if (object != &package_bin->file.objects[skin.object]) loaded_objects.push_back(object);
+            }
+            // The base skin's effect map, from the game's own skin0.bin (the package replaces it)
+            auto base = std::map<std::uint32_t, std::uint32_t>{};
+            if (auto const game_wad = game.mounts.find(package_bin->mount); game_wad != game.mounts.end()) {
+                auto const entry = game_wad->second.archive.entries.find(
+                    hash::Xxh64(fmt::format("data/characters/{}/skins/skin0.bin", champion)));
+                auto const bytes = entry == game_wad->second.archive.entries.end() ? std::nullopt : prop_bytes(entry->second);
+                if (bytes) {
+                    try {
+                        auto const file = parse(*bytes);
+                        auto base_objects = std::unordered_map<std::uint32_t, Object const*>{};
+                        for (auto const& object : file.objects) base_objects.try_emplace(object.path, &object);
+                        auto find_base = [&](std::uint32_t path) -> Object const* {
+                            auto const it = base_objects.find(path);
+                            return it == base_objects.end() ? nullptr : it->second;
+                        };
+                        for (auto const& object : file.objects) {
+                            if (object.cls == CLS_SKIN_DATA) base = effect_entries(effect_map(object, find_base));
+                        }
+                    } catch (ParseError const&) {
+                    }
+                }
+            }
+            auto const real = effect_entries(effect_map(*game_skin, find));
+            auto const* package_map = effect_map(package_bin->file.objects[skin.object], find);
+            auto const aliases = base.empty() || real.empty() || !package_map
+                                     ? std::map<std::uint32_t, std::uint32_t>{}
+                                     : skin_only_effects(real, base, find, loaded_objects, champion);
+            // Only keys the package still plays as the base skin does
+            auto wanted = std::map<std::uint32_t, std::uint32_t>{};
+            for (std::size_t i = 0; package_map && i + 1 < package_map->items.size(); i += 2) {
+                auto const alias = aliases.find((std::uint32_t)package_map->items[i].num);
+                if (alias != aliases.end() && package_map->items[i + 1].num == base.at(alias->first)) {
+                    wanted.insert(*alias);
+                }
+            }
+            if (!wanted.empty()) {
+                auto& skin_data = package_bin->file.objects[skin.object];
+                auto const resolver_path = (std::uint32_t)find_field(skin_data.fields, F_RESOLVER)->num;
+                // The map changed is the package's own: one the game's .bin holds (a package linking the
+                // skin's own map) is copied into the package first, the game's left as it is for the
+                // players who own the skin
+                auto own = std::find_if(package_bin->file.objects.begin(), package_bin->file.objects.end(),
+                                        [&](Object const& o) { return o.path == resolver_path; });
+                if (own == package_bin->file.objects.end()) {
+                    auto copy = *find(resolver_path);
+                    copy.path = fnv1a(fmt::format("zushi/{:08x}/resources", skin_data.path));
+                    auto const copy_path = copy.path;
+                    auto& objects_out = package_bin->file.objects;
+                    auto existing = std::find_if(objects_out.begin(), objects_out.end(),
+                                                 [&](Object const& o) { return o.path == copy_path; });
+                    if (existing != objects_out.end()) {
+                        *existing = std::move(copy);
+                    } else {
+                        objects_out.push_back(std::move(copy));  // after the skin data: its index holds
+                    }
+                    for (auto& field : objects_out[skin.object].fields) {
+                        if (field.name == F_RESOLVER) field.value.num = copy_path;
+                    }
+                    own = std::find_if(objects_out.begin(), objects_out.end(),
+                                       [&](Object const& o) { return o.path == copy_path; });
+                }
+                auto given = std::size_t{};
+                for (auto& field : own->fields) {
+                    if (field.name != F_RESOURCE_MAP || field.value.type != T_MAP) continue;
+                    for (std::size_t i = 0; i + 1 < field.value.items.size(); i += 2) {
+                        auto const alias = wanted.find((std::uint32_t)field.value.items[i].num);
+                        if (alias == wanted.end()) continue;
+                        field.value.items[i + 1].num = alias->second;
+                        ++given;
+                    }
+                }
+                if (given) {
+                    package_bin->changed = true;
+                    logi("Gave {} effect(s) the server plays only for {} to the keys it plays instead in {}",
+                         given,
+                         real_name.empty() ? "the skin" : real_name,
+                         mod.name);
+                }
+            }
+        }
+
         try {
-            if (unshadow_package_events(package_skin, mod, game, mod.name)) ++changed_banks;
+            if (unshadow_package_events(package_bin->file.objects[skin.object], mod, game, mod.name)) ++changed_banks;
         } catch (std::exception const& e) {
             logw("Sound events of {} left as they are: {}", mod.name, e.what());
             error::stack().clear();
         }
         try {
-            if (restore_sound_layers(package_skin, *game_skin, mod, game, mod.name)) ++changed_banks;
+            if (restore_sound_layers(package_bin->file.objects[skin.object], *game_skin, mod, game, mod.name)) ++changed_banks;
         } catch (std::exception const& e) {
             // The banks are left as the package ships them
             logw("Sound layers of {} left as they are: {}", mod.name, e.what());
